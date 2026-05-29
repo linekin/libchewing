@@ -11,6 +11,25 @@ use crate::{
     zhuyin::Syllable,
 };
 
+const GLOBAL_TOTAL: f64 = 1_000_000_000.0;
+
+/// log probability of phrase length calculated from tsi.src
+fn log_length_prob(syllable_len: usize) -> f64 {
+    match syllable_len {
+        1 => -1.520439227173415,
+        2 => -0.4236568120124837,
+        3 => -1.455835986003893,
+        4 => -1.6178072894679227,
+        5 => -4.425765184802149,
+        _ => -4.787357595622411,
+    }
+}
+
+fn phrase_log_probability(freq: u32, syllable_len: usize) -> f64 {
+    let log_phrase_prob = (freq.clamp(1, 9999999) as f64 / GLOBAL_TOTAL).ln();
+    log_phrase_prob + log_length_prob(syllable_len)
+}
+
 /// The default Chewing conversion method.
 #[derive(Debug, Default)]
 pub struct ChewingEngine {
@@ -42,8 +61,7 @@ impl ChewingEngine {
             trace!("paths: {:#?}", paths);
             debug_assert!(!paths.is_empty());
 
-            // TODO: Reranking
-            paths.sort_by(|a, b| b.cmp(a));
+            self.rerank_paths(dict, comp, &mut paths);
             paths
         };
         paths
@@ -142,9 +160,6 @@ impl ChewingEngine {
             .collect();
 
         let max_phrases_count = 10;
-        // Approximate value. We only use this global for scaling for now, so we can
-        // use any value.
-        let global_total: f64 = 1_000_000_000.0;
         let mut phrases = dict
             .lookup(&syllables, self.lookup_strategy)
             .into_iter()
@@ -167,17 +182,7 @@ impl ChewingEngine {
                 true
             })
             .map(|phrase| {
-                let log_phrase_prob = (phrase.freq().clamp(1, 9999999) as f64 / global_total).ln();
-                let log_length_prob: f64 = match syllables.len() {
-                    // log probability of phrase lenght calculated from tsi.src
-                    1 => -1.520439227173415,
-                    2 => -0.4236568120124837,
-                    3 => -1.455835986003893,
-                    4 => -1.6178072894679227,
-                    5 => -4.425765184802149,
-                    _ => -4.787357595622411,
-                };
-                let log_prob = log_phrase_prob + log_length_prob;
+                let log_prob = phrase_log_probability(phrase.freq(), syllables.len());
                 debug_assert!(log_prob.is_normal());
                 PossiblePhrase::Phrase(phrase, log_prob)
             })
@@ -345,6 +350,63 @@ impl ChewingEngine {
         path.reverse();
         Some(path)
     }
+
+    /// Re-score candidate paths to prefer keeping known multi-character phrases
+    /// intact when single-character dictionary entries have inflated frequencies.
+    fn rerank_paths<D: Dictionary + ?Sized>(
+        &self,
+        dict: &D,
+        comp: &Composition,
+        paths: &mut [PossiblePath],
+    ) {
+        paths.sort_by(|a, b| {
+            let score_a = a.reranked_probability(self, dict, comp);
+            let score_b = b.reranked_probability(self, dict, comp);
+            score_b
+                .total_cmp(&score_a)
+                .then_with(|| a.intervals.len().cmp(&b.intervals.len()))
+        });
+    }
+
+    fn cohesion_adjustment<D: Dictionary + ?Sized>(
+        &self,
+        dict: &D,
+        comp: &Composition,
+        intervals: &[PossibleInterval],
+    ) -> f64 {
+        let mut adjustment = 0.0;
+        for window in intervals.windows(2) {
+            let left = &window[0];
+            let right = &window[1];
+            if left.end != right.start {
+                continue;
+            }
+            if matches!(comp.gap(left.end), Some(Gap::Break)) {
+                continue;
+            }
+            let syllables: Vec<Syllable> = comp.symbols()[left.start..right.end]
+                .iter()
+                .filter_map(|symbol| symbol.to_syllable())
+                .collect();
+            if syllables.len() != right.end - left.start {
+                continue;
+            }
+            let merged_text = format!("{}{}", left.phrase, right.phrase);
+            let split_log_prob = left.phrase.log_prob() + right.phrase.log_prob();
+            let combined_log_prob = dict
+                .lookup(&syllables, self.lookup_strategy)
+                .into_iter()
+                .filter(|phrase| phrase.as_str() == merged_text)
+                .map(|phrase| phrase_log_probability(phrase.freq(), syllables.len()))
+                .max_by(|a, b| a.total_cmp(b));
+            if let Some(combined_log_prob) = combined_log_prob {
+                // When a dictionary compound exists for this span, remove the
+                // score advantage gained by splitting into single characters.
+                adjustment -= (split_log_prob - combined_log_prob).max(0.0);
+            }
+        }
+        adjustment
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -472,6 +534,14 @@ impl PossiblePath {
     }
     fn phrase_log_probability(&self) -> f64 {
         self.intervals.iter().map(|it| it.phrase.log_prob()).sum()
+    }
+    fn reranked_probability<D: Dictionary + ?Sized>(
+        &self,
+        engine: &ChewingEngine,
+        dict: &D,
+        comp: &Composition,
+    ) -> f64 {
+        self.total_probability() + engine.cohesion_adjustment(dict, comp, &self.intervals)
     }
 }
 
@@ -695,6 +765,35 @@ mod tests {
                 end: 2,
                 is_phrase: true,
                 text: "測試".into()
+            }],
+            engine.convert(&dict, &composition)[0].intervals
+        );
+    }
+
+    #[test]
+    fn convert_prefers_compound_over_high_freq_single_chars() {
+        let dict = TrieBuf::from([
+            (vec![syl![D, AI, TONE4]], vec![("代", 9_999_999)]),
+            (vec![syl![B, I, AU, TONE3]], vec![("表", 9_999_999)]),
+            (
+                vec![syl![D, AI, TONE4], syl![B, I, AU, TONE3]],
+                vec![("代表", 200)],
+            ),
+        ]);
+        let engine = ChewingEngine::new();
+        let mut composition = Composition::new();
+        for sym in [
+            Symbol::from(syl![D, AI, TONE4]),
+            Symbol::from(syl![B, I, AU, TONE3]),
+        ] {
+            composition.push(sym);
+        }
+        assert_eq!(
+            vec![Interval {
+                start: 0,
+                end: 2,
+                is_phrase: true,
+                text: "代表".into()
             }],
             engine.convert(&dict, &composition)[0].intervals
         );
