@@ -11,6 +11,25 @@ use crate::{
     zhuyin::Syllable,
 };
 
+const GLOBAL_TOTAL: f64 = 1_000_000_000.0;
+
+/// log probability of phrase length calculated from tsi.src
+fn log_length_prob(syllable_len: usize) -> f64 {
+    match syllable_len {
+        1 => -1.520439227173415,
+        2 => -0.4236568120124837,
+        3 => -1.455835986003893,
+        4 => -1.6178072894679227,
+        5 => -4.425765184802149,
+        _ => -4.787357595622411,
+    }
+}
+
+fn phrase_log_probability(freq: u32, syllable_len: usize) -> f64 {
+    let log_phrase_prob = (freq.clamp(1, 9999999) as f64 / GLOBAL_TOTAL).ln();
+    log_phrase_prob + log_length_prob(syllable_len)
+}
+
 /// The default Chewing conversion method.
 #[derive(Debug, Default)]
 pub struct ChewingEngine {
@@ -42,8 +61,14 @@ impl ChewingEngine {
             trace!("paths: {:#?}", paths);
             debug_assert!(!paths.is_empty());
 
-            // TODO: Reranking
-            paths.sort_by(|a, b| b.cmp(a));
+            self.rerank_paths(dict, comp, &mut paths);
+            // After reranking, collapse equal-text resegmentations so Tab
+            // cycling shows distinct surface strings.
+            let mut seen_text = HashSet::new();
+            paths.retain(|path| {
+                let text: String = path.intervals.iter().map(|it| it.phrase.to_string()).collect();
+                seen_text.insert(text)
+            });
             paths
         };
         paths
@@ -142,9 +167,6 @@ impl ChewingEngine {
             .collect();
 
         let max_phrases_count = 10;
-        // Approximate value. We only use this global for scaling for now, so we can
-        // use any value.
-        let global_total: f64 = 1_000_000_000.0;
         let mut phrases = dict
             .lookup(&syllables, self.lookup_strategy)
             .into_iter()
@@ -167,17 +189,7 @@ impl ChewingEngine {
                 true
             })
             .map(|phrase| {
-                let log_phrase_prob = (phrase.freq().clamp(1, 9999999) as f64 / global_total).ln();
-                let log_length_prob: f64 = match syllables.len() {
-                    // log probability of phrase lenght calculated from tsi.src
-                    1 => -1.520439227173415,
-                    2 => -0.4236568120124837,
-                    3 => -1.455835986003893,
-                    4 => -1.6178072894679227,
-                    5 => -4.425765184802149,
-                    _ => -4.787357595622411,
-                };
-                let log_prob = log_phrase_prob + log_length_prob;
+                let log_prob = phrase_log_probability(phrase.freq(), syllables.len());
                 debug_assert!(log_prob.is_normal());
                 PossiblePhrase::Phrase(phrase, log_prob)
             })
@@ -239,33 +251,49 @@ impl ChewingEngine {
         edges: Vec<Edge>,
         phrases: &[PossiblePhrase],
     ) -> Vec<PossiblePath> {
-        let mut ksp = Vec::with_capacity(k);
-        let mut candidates = vec![];
+        // Yen's "A": every confirmed path
+        let mut ksp: Vec<Vec<Edge>> = Vec::new();
+        let mut candidates: Vec<Vec<Edge>> = Vec::new();
         let mut graph = vec![vec![]; len];
         let mut removed_edges = HashSet::new();
 
         for edge in edges.into_iter() {
             graph[edge.start].push(edge);
         }
-        ksp.push(self.shortest_path(&graph, &removed_edges, 0, len).unwrap());
 
-        for kth in 1..k {
-            let prev = kth - 1;
+        // De-duplicated output, in cost order. Keep different segmentations of
+        // the same surface text so post-search reranking can prefer intact
+        // compounds over high-frequency single-character splits.
+        let mut result: Vec<Vec<Edge>> = Vec::with_capacity(k);
+        let mut seen_paths: HashSet<Vec<usize>> = HashSet::new();
+
+        let first = self.shortest_path(&graph, &removed_edges, 0, len).unwrap();
+        seen_paths.insert(first.iter().map(|e| e.sn).collect());
+        result.push(first.clone());
+        ksp.push(first);
+
+        // Bound how many paths we'll confirm while chasing `k` outputs,
+        // so equal-text re-segmentations can't make us loop forever.
+        let max_confirmed = k.saturating_mul(8);
+
+        while result.len() < k && ksp.len() < max_confirmed {
+            let prev = ksp.len() - 1;
             for i in 0..ksp[prev].len() {
-                let spur_node = &ksp[prev][i].start;
+                let spur_node = ksp[prev][i].start;
                 let root_path = &ksp[prev][0..i];
 
+                removed_edges.clear();
                 for p in &ksp {
-                    if i < p.len() {
+                    if p.len() > i && &p[0..i] == root_path {
                         removed_edges.insert(p[i].sn);
                     }
                 }
 
-                if let Some(spur_path) = self.shortest_path(&graph, &removed_edges, *spur_node, len)
+                if let Some(spur_path) = self.shortest_path(&graph, &removed_edges, spur_node, len)
                 {
                     let mut total_path = root_path.to_vec();
                     total_path.extend(spur_path);
-                    if !ksp.contains(&total_path) {
+                    if !ksp.contains(&total_path) && !candidates.contains(&total_path) {
                         candidates.push(total_path);
                     }
                 }
@@ -273,10 +301,24 @@ impl ChewingEngine {
             if candidates.is_empty() {
                 break;
             }
-            candidates.sort_unstable_by_key(|k| k.len());
-            ksp.push(candidates.swap_remove(0));
+            candidates.sort_unstable_by(|a, b| {
+                let cost_a: f64 = a.iter().map(|e| e.cost).sum();
+                let cost_b: f64 = b.iter().map(|e| e.cost).sum();
+                cost_a.total_cmp(&cost_b)
+            });
+            let next = candidates.swap_remove(0);
+
+            // Always confirm into A (keeps Yen's state complete) ...
+            ksp.push(next.clone());
+            // ... and keep distinct segmentations for reranking.
+            let edge_ids: Vec<usize> = next.iter().map(|e| e.sn).collect();
+            if seen_paths.insert(edge_ids) {
+                result.push(next);
+            }
         }
-        ksp.into_iter()
+
+        result
+            .into_iter()
             .map(|edges| {
                 edges
                     .into_iter()
@@ -303,8 +345,10 @@ impl ChewingEngine {
         source: usize,
         goal: usize,
     ) -> Option<Vec<Edge>> {
+        let mut dist: Vec<f64> = vec![f64::INFINITY; goal + 1];
         let mut back_link: Vec<Option<Edge>> = vec![None; goal + 1];
         let mut frontier = BinaryHeap::new();
+        dist[source] = 0.0;
         frontier.push(FrontierNode {
             position: source,
             cost: 0.0,
@@ -313,7 +357,7 @@ impl ChewingEngine {
             if position == goal {
                 break;
             }
-            if back_link[position].is_some_and(|prev| cost > prev.cost) {
+            if cost > dist[position] {
                 continue;
             }
             if let Some(neighbor_edges) = graph.get(position) {
@@ -321,16 +365,14 @@ impl ChewingEngine {
                     if removed_edges.contains(&edge.sn) {
                         continue;
                     }
-                    let alt = FrontierNode {
-                        position: edge.end,
-                        cost: cost + edge.cost,
-                    };
-                    if back_link[alt.position].is_none_or(|prev| alt.cost < prev.cost) {
-                        back_link[alt.position] = Some(Edge {
-                            cost: alt.cost,
-                            ..*edge
+                    let alt = cost + edge.cost;
+                    if alt < dist[edge.end] {
+                        dist[edge.end] = alt;
+                        back_link[edge.end] = Some(*edge);
+                        frontier.push(FrontierNode {
+                            position: edge.end,
+                            cost: alt,
                         });
-                        frontier.push(alt);
                     }
                 }
             }
@@ -344,6 +386,78 @@ impl ChewingEngine {
         }
         path.reverse();
         Some(path)
+    }
+
+    /// Re-score candidate paths to prefer keeping known multi-character phrases
+    /// intact when single-character dictionary entries have inflated frequencies.
+    fn rerank_paths<D: Dictionary + ?Sized>(
+        &self,
+        dict: &D,
+        comp: &Composition,
+        paths: &mut [PossiblePath],
+    ) {
+        paths.sort_by(|a, b| {
+            let score_a = a.reranked_probability(self, dict, comp);
+            let score_b = b.reranked_probability(self, dict, comp);
+            score_b
+                .total_cmp(&score_a)
+                .then_with(|| a.intervals.len().cmp(&b.intervals.len()))
+        });
+    }
+
+    fn cohesion_adjustment<D: Dictionary + ?Sized>(
+        &self,
+        dict: &D,
+        comp: &Composition,
+        intervals: &[PossibleInterval],
+    ) -> f64 {
+        let mut adjustment = 0.0;
+        // Check adjacent pairs and longer consecutive runs so a known
+        // compound split into 3+ pieces is also pulled back together.
+        for window_size in 2..=intervals.len().min(4) {
+            for window in intervals.windows(window_size) {
+                if !Self::is_contiguous_phrase_run(comp, window) {
+                    continue;
+                }
+                let start = window[0].start;
+                let end = window[window_size - 1].end;
+                let syllables: Vec<Syllable> = comp.symbols()[start..end]
+                    .iter()
+                    .filter_map(|symbol| symbol.to_syllable())
+                    .collect();
+                if syllables.len() != end - start {
+                    continue;
+                }
+                let merged_text: String = window.iter().map(|it| it.phrase.to_string()).collect();
+                let split_log_prob: f64 = window.iter().map(|it| it.phrase.log_prob()).sum();
+                let combined_log_prob = dict
+                    .lookup(&syllables, self.lookup_strategy)
+                    .into_iter()
+                    .filter(|phrase| phrase.as_str() == merged_text)
+                    .map(|phrase| phrase_log_probability(phrase.freq(), syllables.len()))
+                    .max_by(|a, b| a.total_cmp(b));
+                if let Some(combined_log_prob) = combined_log_prob {
+                    // When a dictionary compound exists for this span, remove the
+                    // score advantage gained by splitting into smaller pieces.
+                    adjustment -= (split_log_prob - combined_log_prob).max(0.0);
+                }
+            }
+        }
+        adjustment
+    }
+
+    fn is_contiguous_phrase_run(comp: &Composition, window: &[PossibleInterval]) -> bool {
+        for pair in window.windows(2) {
+            let left = &pair[0];
+            let right = &pair[1];
+            if left.end != right.start {
+                return false;
+            }
+            if matches!(comp.gap(left.end), Some(Gap::Break)) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -401,8 +515,10 @@ impl PartialOrd for FrontierNode {
 impl Eq for FrontierNode {}
 
 impl PartialEq for FrontierNode {
+    // Consistent with `Ord`: both compare by `cost` so that
+    // `a == b` <=> `a.cmp(&b) == Ordering::Equal`.
     fn eq(&self, other: &Self) -> bool {
-        self.position == other.position
+        self.cost == other.cost
     }
 }
 
@@ -472,6 +588,14 @@ impl PossiblePath {
     }
     fn phrase_log_probability(&self) -> f64 {
         self.intervals.iter().map(|it| it.phrase.log_prob()).sum()
+    }
+    fn reranked_probability<D: Dictionary + ?Sized>(
+        &self,
+        engine: &ChewingEngine,
+        dict: &D,
+        comp: &Composition,
+    ) -> f64 {
+        self.total_probability() + engine.cohesion_adjustment(dict, comp, &self.intervals)
     }
 }
 
@@ -695,6 +819,66 @@ mod tests {
                 end: 2,
                 is_phrase: true,
                 text: "測試".into()
+            }],
+            engine.convert(&dict, &composition)[0].intervals
+        );
+    }
+
+    #[test]
+    fn convert_prefers_compound_over_high_freq_single_chars() {
+        let dict = TrieBuf::from([
+            (vec![syl![D, AI, TONE4]], vec![("代", 9_999_999)]),
+            (vec![syl![B, I, AU, TONE3]], vec![("表", 9_999_999)]),
+            (
+                vec![syl![D, AI, TONE4], syl![B, I, AU, TONE3]],
+                vec![("代表", 200)],
+            ),
+        ]);
+        let engine = ChewingEngine::new();
+        let mut composition = Composition::new();
+        for sym in [
+            Symbol::from(syl![D, AI, TONE4]),
+            Symbol::from(syl![B, I, AU, TONE3]),
+        ] {
+            composition.push(sym);
+        }
+        assert_eq!(
+            vec![Interval {
+                start: 0,
+                end: 2,
+                is_phrase: true,
+                text: "代表".into()
+            }],
+            engine.convert(&dict, &composition)[0].intervals
+        );
+    }
+
+    #[test]
+    fn convert_prefers_three_char_compound_over_split_chars() {
+        let dict = TrieBuf::from([
+            (vec![syl![G, U, O, TONE2]], vec![("國", 9_999_999)]),
+            (vec![syl![M, I, EN, TONE2]], vec![("民", 9_999_999)]),
+            (vec![syl![D, ANG]], vec![("黨", 9_999_999)]),
+            (
+                vec![syl![G, U, O, TONE2], syl![M, I, EN, TONE2], syl![D, ANG]],
+                vec![("國民黨", 100)],
+            ),
+        ]);
+        let engine = ChewingEngine::new();
+        let mut composition = Composition::new();
+        for sym in [
+            Symbol::from(syl![G, U, O, TONE2]),
+            Symbol::from(syl![M, I, EN, TONE2]),
+            Symbol::from(syl![D, ANG]),
+        ] {
+            composition.push(sym);
+        }
+        assert_eq!(
+            vec![Interval {
+                start: 0,
+                end: 3,
+                is_phrase: true,
+                text: "國民黨".into()
             }],
             engine.convert(&dict, &composition)[0].intervals
         );
@@ -987,15 +1171,19 @@ mod tests {
     }
 
     #[test]
-    fn convert_pathological_case() {
+    fn convert_collapses_equal_text_resegmentations() {
         let dict = test_dictionary();
         let engine = ChewingEngine::new();
         let mut composition = Composition::new();
         for _ in 0..80 {
             composition.push(Symbol::from(syl![H, A]));
         }
-        assert_eq!(40, engine.convert(&dict, &composition)[0].intervals.len());
-        assert_eq!(41, engine.convert(&dict, &composition)[1].intervals.len());
-        assert_eq!(41, engine.convert(&dict, &composition)[2].intervals.len());
+        let outcomes = engine.convert(&dict, &composition);
+        // Every segmentation of 80 ㄏㄚ (e.g. 40x哈哈, 39x哈哈+2x哈, …) renders to
+        // the identical visible string, so de-duplicating by text leaves exactly
+        // one candidate instead of dozens of equal-looking re-segmentations.
+        assert_eq!(1, outcomes.len());
+        // The cheapest segmentation pairs every ㄏㄚ into 哈哈 -> 40 intervals.
+        assert_eq!(40, outcomes[0].intervals.len());
     }
 }
