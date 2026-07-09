@@ -598,6 +598,11 @@ void test_select_with_auto_snapshot()
     chewing_set_phraseChoiceRearward(ctx, 1);
     chewing_config_set_int(ctx, "chewing.auto_snapshot_selections", 1);
 
+    type_keystroke_by_string(ctx, "hk4g4<T><T>");
+    ok_preedit_buffer(ctx, "策士");
+
+    chewing_clean_preedit_buf(ctx);
+
     type_keystroke_by_string(ctx, "hk4hk4g4<<><L><L><D><D>5");
     ok_preedit_buffer(ctx, "測策士，");
 
@@ -1034,7 +1039,7 @@ void test_Tab_at_the_end()
     ok_preedit_buffer(ctx, "策試一下");
 
     type_keystroke_by_string(ctx, "<T>");
-    ok_preedit_buffer(ctx, "測試儀下");
+    ok_preedit_buffer(ctx, "策士一下");
 
     chewing_delete(ctx);
 }
@@ -1677,7 +1682,7 @@ void test_five_word_phrase()
 
     ok(chewing_interval_hasNext(ctx) == 1, "shall have next interval");
     chewing_interval_Get(ctx, &it);
-    ok(it.from == 0 && it.to == 5, "interval (%d, %d) shall be (0, 5)", it.from, it.to);
+    ok(it.from == 0 && it.to == 2, "interval (%d, %d) shall be (0, 2)", it.from, it.to);
 
     chewing_delete(ctx);
 }

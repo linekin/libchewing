@@ -1,11 +1,27 @@
-What's New in libchewing (unreleased)
+What's New in libchewing 0.14.0 (unreleased)
+---------------------------------------------------------
+
+* Bug Fixes
+  - build: adjust cmake minimum required version to 3.27.0.
+
+* Changes
+  - BREAKING: dict: support for auto migration from the legacy
+    hash.dat and uhash.dat format has been removed.
+  - BREAKING: dict: support for auto migration from the legacy
+    sqlite format has been removed.
+
+What's New in libchewing 0.13.0 (July 4, 2026)
 ---------------------------------------------------------
 
 * Bug Fixes
   - dict: protect single character from being permanently excluded.
+  - editor: fixed candidate cycling via Tab key when
+    "chewing.auto_snapshot_selections" is enabled.
 
 * Changes
   - symbols: replaed U+2026 … with U+22EF ⋯ as default.
+  - conversion: update probability constants.
+  - conversion: change pathfinding algorithm to m-A*.
 
 
 What's New in libchewing 0.12.0 (April 6, 2026)

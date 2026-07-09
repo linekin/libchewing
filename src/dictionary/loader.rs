@@ -2,16 +2,13 @@ use std::{
     error::Error,
     ffi::OsStr,
     fmt::Display,
-    fs::{self, File},
-    io::{self, Seek},
+    fs, io,
     path::{Path, PathBuf},
 };
 
 use log::{error, info};
 
-#[cfg(feature = "sqlite")]
-use super::SqliteDictionary;
-use super::{Dictionary, TrieBuf, uhash};
+use super::{Dictionary, TrieBuf};
 use crate::exn::{Exn, ResultExt};
 use crate::{
     dictionary::DictionaryUsage,
@@ -19,9 +16,7 @@ use crate::{
     path::{find_files_by_names, find_path_by_files, search_path_from_env_var, userphrase_path},
 };
 
-const UD_UHASH_FILE_NAME: &str = "uhash.dat";
 // const UD_TRIE_FILE_NAME: &str = "chewing.dat";
-const UD_SQLITE_FILE_NAME: &str = "chewing.sqlite3";
 const UD_MEM_FILE_NAME: &str = ":memory:";
 const ABBREV_FILE_NAME: &str = "swkb.dat";
 const SYMBOLS_FILE_NAME: &str = "symbols.dat";
@@ -102,7 +97,7 @@ impl AssetLoader {
         let parent_path =
             find_path_by_files(&search_path, &[ABBREV_FILE_NAME]).or_raise(not_found)?;
         let abbrev_path = parent_path.join(ABBREV_FILE_NAME);
-        info!("Loading {ABBREV_FILE_NAME}");
+        info!("Load abbrev table: {}", abbrev_path.display());
         AbbrevTable::open(abbrev_path).or_raise(error)
     }
     /// Loads the symbol table.
@@ -117,7 +112,7 @@ impl AssetLoader {
         let parent_path =
             find_path_by_files(&search_path, &[SYMBOLS_FILE_NAME]).or_raise(not_found)?;
         let symbol_path = parent_path.join(SYMBOLS_FILE_NAME);
-        info!("Loading {SYMBOLS_FILE_NAME}");
+        info!("Load symbol table: {}", symbol_path.display());
         SymbolSelector::open(symbol_path).or_raise(error)
     }
 }
@@ -169,7 +164,6 @@ impl UserDictionaryManager {
             return Ok(Self::in_memory());
         }
         if data_path.exists() {
-            info!("Use existing user dictionary {}", data_path.display());
             return loader
                 .guess_format_and_load(&data_path)
                 .map(|mut dict| {
@@ -180,57 +174,11 @@ impl UserDictionaryManager {
         }
         let userdata_dir = data_path.parent().expect("path should contain a filename");
         if !userdata_dir.exists() {
-            info!("Creating userdata_dir: {}", userdata_dir.display());
+            info!("Create user data dir: {}", userdata_dir.display());
             fs::create_dir_all(userdata_dir).or_raise(error)?;
         }
-        info!(
-            "Creating a fresh user dictionary at {}",
-            data_path.display()
-        );
+        info!("Create a fresh user dictionary: {}", data_path.display());
         let mut fresh_dict = loader.guess_format_and_load(&data_path).or_raise(error)?;
-
-        let user_dict_path = userdata_dir.join(UD_SQLITE_FILE_NAME);
-        if cfg!(feature = "sqlite") && user_dict_path.exists() {
-            #[cfg(feature = "sqlite")]
-            {
-                info!(
-                    "Importing existing sqlite dictionary at {}",
-                    user_dict_path.display()
-                );
-                let dict = SqliteDictionary::open(user_dict_path).or_raise(error)?;
-                for (syllables, phrase) in dict.entries() {
-                    let freq = phrase.freq();
-                    let last_used = phrase.last_used().unwrap_or_default();
-                    fresh_dict
-                        .update_phrase(&syllables, phrase, freq, last_used)
-                        .or_raise(error)?;
-                }
-                fresh_dict.flush().or_raise(error)?;
-            }
-        } else {
-            let uhash_path = userdata_dir.join(UD_UHASH_FILE_NAME);
-            if uhash_path.exists() {
-                info!(
-                    "Importing existing uhash dictionary at {}",
-                    user_dict_path.display()
-                );
-                let mut input = File::open(uhash_path).or_raise(error)?;
-                if let Ok(phrases) = uhash::try_load_bin(&input).or_else(|_| {
-                    input.rewind()?;
-                    uhash::try_load_text(&input)
-                }) {
-                    for (syllables, phrase) in phrases {
-                        let freq = phrase.freq();
-                        let last_used = phrase.last_used().unwrap_or_default();
-                        fresh_dict
-                            .update_phrase(&syllables, phrase, freq, last_used)
-                            .or_raise(error)?;
-                    }
-                    fresh_dict.flush().or_raise(error)?;
-                }
-            }
-        }
-
         fresh_dict.set_usage(DictionaryUsage::User);
         Ok(fresh_dict)
     }
@@ -249,7 +197,7 @@ impl UserDictionaryManager {
             .or_raise(not_found)?;
         let userdata_dir = data_path.parent().expect("path should contain a filename");
         if !userdata_dir.exists() {
-            info!("Creating userdata_dir: {}", userdata_dir.display());
+            info!("Create user data dir: {}", userdata_dir.display());
             fs::create_dir_all(&userdata_dir).or_raise(error)?;
         }
         let exclude_dict_path = userdata_dir.join("chewing-deleted.dat");
@@ -283,7 +231,7 @@ impl SingleDictionaryLoader {
         dict_path: &PathBuf,
     ) -> Result<Box<dyn Dictionary>, LoadDictionaryError> {
         let error = || LoadDictionaryError::new("failed to parse and load dictionary");
-        info!("Loading dictionary {}", dict_path.display());
+        info!("Load dictionary: {}", dict_path.display());
         if self.migrate_sqlite && dict_path.is_file() {
             let metadata = dict_path.metadata().or_raise(error)?;
             if metadata.permissions().readonly() {
@@ -292,24 +240,7 @@ impl SingleDictionaryLoader {
         }
 
         let ext = dict_path.extension().unwrap_or(OsStr::new("unknown"));
-        if ext.eq_ignore_ascii_case("sqlite3") {
-            #[cfg(feature = "sqlite")]
-            {
-                if self.migrate_sqlite {
-                    SqliteDictionary::open(dict_path)
-                        .map(|dict| Box::new(dict) as Box<dyn Dictionary>)
-                        .or_raise(error)
-                } else {
-                    SqliteDictionary::open_readonly(dict_path)
-                        .map(|dict| Box::new(dict) as Box<dyn Dictionary>)
-                        .or_raise(error)
-                }
-            }
-            #[cfg(not(feature = "sqlite"))]
-            {
-                Err(error().with_source(io::Error::from(io::ErrorKind::Unsupported)))
-            }
-        } else if ext.eq_ignore_ascii_case("dat") {
+        if ext.eq_ignore_ascii_case("dat") {
             TrieBuf::open(dict_path)
                 .map(|dict| Box::new(dict) as Box<dyn Dictionary>)
                 .or_raise(error)
