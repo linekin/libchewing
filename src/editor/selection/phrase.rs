@@ -239,10 +239,92 @@ impl PhraseSelector {
                 candidates.extend(dict.lookup(&[syl], self.lookup_strategy).into_iter())
             }
         }
+        let conversion = editor.conversion();
+        let context_bonus = |phrase: &crate::dictionary::Phrase| {
+            self.context_affinity_score(phrase.as_str(), dict, &conversion)
+        };
         if editor.options.sort_candidates_by_frequency {
-            candidates.sort_by_key(|ph| Reverse(ph.freq()));
+            candidates.sort_by_key(|ph| Reverse((context_bonus(ph), ph.freq())));
+        } else {
+            // Prefer candidates that form known compounds with neighboring
+            // converted text, while preserving dictionary order otherwise.
+            let mut ranked: Vec<_> = candidates
+                .into_iter()
+                .enumerate()
+                .map(|(idx, ph)| (Reverse(context_bonus(&ph)), idx, ph))
+                .collect();
+            ranked.sort();
+            candidates = ranked.into_iter().map(|(_, _, ph)| ph).collect();
         }
         candidates.into_iter().map(|ph| ph.into()).collect()
+    }
+
+    /// Score how well a candidate fits neighboring converted phrases.
+    ///
+    /// When the buffer already contains surrounding text, prefer candidates
+    /// that complete a known multi-character phrase with those neighbors.
+    fn context_affinity_score(
+        &self,
+        candidate: &str,
+        dict: &Layered,
+        conversion: &[Interval],
+    ) -> u32 {
+        let mut score = 0u32;
+
+        if self.begin > 0
+            && let Some(left_char) = Self::char_at(conversion, self.begin - 1)
+        {
+            let start = self.begin - 1;
+            let syllables: Vec<Syllable> = self.com.symbols()[start..self.end]
+                .iter()
+                .filter_map(|s| s.to_syllable())
+                .collect();
+            if syllables.len() == self.end - start {
+                let merged = format!("{left_char}{candidate}");
+                if let Some(freq) = dict
+                    .lookup(&syllables, self.lookup_strategy)
+                    .into_iter()
+                    .filter(|ph| ph.as_str() == merged)
+                    .map(|ph| ph.freq())
+                    .max()
+                {
+                    score = score.saturating_add(freq.saturating_add(1));
+                }
+            }
+        }
+
+        if self.end < self.com.len()
+            && let Some(right_char) = Self::char_at(conversion, self.end)
+        {
+            let end = self.end + 1;
+            let syllables: Vec<Syllable> = self.com.symbols()[self.begin..end]
+                .iter()
+                .filter_map(|s| s.to_syllable())
+                .collect();
+            if syllables.len() == end - self.begin {
+                let merged = format!("{candidate}{right_char}");
+                if let Some(freq) = dict
+                    .lookup(&syllables, self.lookup_strategy)
+                    .into_iter()
+                    .filter(|ph| ph.as_str() == merged)
+                    .map(|ph| ph.freq())
+                    .max()
+                {
+                    score = score.saturating_add(freq.saturating_add(1));
+                }
+            }
+        }
+
+        score
+    }
+
+    fn char_at(conversion: &[Interval], index: usize) -> Option<char> {
+        for interval in conversion {
+            if index >= interval.start && index < interval.end {
+                return interval.text.chars().nth(index - interval.start);
+            }
+        }
+        None
     }
 
     pub(crate) fn interval(&self, phrase: impl Into<Box<str>>) -> Interval {

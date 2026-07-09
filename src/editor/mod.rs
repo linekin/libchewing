@@ -581,7 +581,7 @@ impl SharedState {
         self.notice_buffer.clear();
         self.nth_conversion = 0;
     }
-    fn conversion(&self) -> Vec<Interval> {
+    pub(crate) fn conversion(&self) -> Vec<Interval> {
         let paths = self.conv.convert(&self.dict, self.com.as_ref());
         if paths.is_empty() {
             return vec![];
@@ -1784,6 +1784,64 @@ mod tests {
             .all_candidates()
             .expect("should be in selection mode");
         assert_eq!(vec!["冊", "測"], candidates);
+    }
+
+    #[test]
+    fn editing_mode_input_bopomofo_select_context_aware() {
+        let dict = TrieBuf::from([
+            (
+                vec![crate::syl![bpmf::C, bpmf::E, bpmf::TONE4]],
+                vec![("測", 100), ("冊", 50)],
+            ),
+            (
+                vec![crate::syl![bpmf::SH, bpmf::TONE4]],
+                vec![("市", 200), ("試", 100)],
+            ),
+            (
+                vec![
+                    crate::syl![bpmf::C, bpmf::E, bpmf::TONE4],
+                    crate::syl![bpmf::SH, bpmf::TONE4],
+                ],
+                vec![("測試", 10)],
+            ),
+        ]);
+        let dict = Layered::new(vec![Box::new(dict), Box::new(TrieBuf::new_in_memory())]);
+        let conversion_engine = Box::new(ChewingEngine::new());
+        let estimate = LaxUserFreqEstimate::new(0);
+        let abbrev = AbbrevTable::new();
+        let sym_sel = SymbolSelector::default();
+        let mut editor = Editor::new(conversion_engine, dict, estimate, abbrev, sym_sel);
+
+        // Type ㄘㄜˋㄕˋ then select the second syllable so context can prefer 試.
+        for (code, ksym) in [
+            (keycode::KEY_H, keysym::SYM_LOWER_H),
+            (keycode::KEY_K, keysym::SYM_LOWER_K),
+            (keycode::KEY_4, keysym::SYM_4),
+            (keycode::KEY_G, keysym::SYM_LOWER_G),
+            (keycode::KEY_4, keysym::SYM_4),
+        ] {
+            editor.process_keyevent(KeyboardEvent::builder().code(code).ksym(ksym).build());
+        }
+        // Move cursor onto the second character and open candidates.
+        editor.process_keyevent(
+            KeyboardEvent::builder()
+                .code(keycode::KEY_LEFT)
+                .ksym(keysym::SYM_LEFT)
+                .build(),
+        );
+        editor.process_keyevent(
+            KeyboardEvent::builder()
+                .code(keycode::KEY_DOWN)
+                .ksym(keysym::SYM_DOWN)
+                .build(),
+        );
+        let candidates = editor
+            .all_candidates()
+            .expect("should be in selection mode");
+        assert_eq!(
+            "試", candidates[0],
+            "context-aware ranking should prefer 試 after 測/冊 to form 測試"
+        );
     }
 
     #[test]

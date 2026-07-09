@@ -62,6 +62,13 @@ impl ChewingEngine {
             debug_assert!(!paths.is_empty());
 
             self.rerank_paths(dict, comp, &mut paths);
+            // After reranking, collapse equal-text resegmentations so Tab
+            // cycling shows distinct surface strings.
+            let mut seen_text = HashSet::new();
+            paths.retain(|path| {
+                let text: String = path.intervals.iter().map(|it| it.phrase.to_string()).collect();
+                seen_text.insert(text)
+            });
             paths
         };
         paths
@@ -254,20 +261,18 @@ impl ChewingEngine {
             graph[edge.start].push(edge);
         }
 
-        // The text the user actually sees for a path.
-        let signature =
-            |path: &[Edge]| -> String { path.iter().map(|e| phrases[e.sn].to_string()).collect() };
-
-        // De-duplicated output, in cost order.
+        // De-duplicated output, in cost order. Keep different segmentations of
+        // the same surface text so post-search reranking can prefer intact
+        // compounds over high-frequency single-character splits.
         let mut result: Vec<Vec<Edge>> = Vec::with_capacity(k);
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen_paths: HashSet<Vec<usize>> = HashSet::new();
 
         let first = self.shortest_path(&graph, &removed_edges, 0, len).unwrap();
-        seen.insert(signature(&first));
+        seen_paths.insert(first.iter().map(|e| e.sn).collect());
         result.push(first.clone());
         ksp.push(first);
 
-        // Bound how many paths we'll confirm while chasing `k` *distinct* outputs,
+        // Bound how many paths we'll confirm while chasing `k` outputs,
         // so equal-text re-segmentations can't make us loop forever.
         let max_confirmed = k.saturating_mul(8);
 
@@ -305,8 +310,9 @@ impl ChewingEngine {
 
             // Always confirm into A (keeps Yen's state complete) ...
             ksp.push(next.clone());
-            // ... but only emit it if it renders to text we haven't shown yet.
-            if seen.insert(signature(&next)) {
+            // ... and keep distinct segmentations for reranking.
+            let edge_ids: Vec<usize> = next.iter().map(|e| e.sn).collect();
+            if seen_paths.insert(edge_ids) {
                 result.push(next);
             }
         }
@@ -406,37 +412,52 @@ impl ChewingEngine {
         intervals: &[PossibleInterval],
     ) -> f64 {
         let mut adjustment = 0.0;
-        for window in intervals.windows(2) {
-            let left = &window[0];
-            let right = &window[1];
-            if left.end != right.start {
-                continue;
-            }
-            if matches!(comp.gap(left.end), Some(Gap::Break)) {
-                continue;
-            }
-            let syllables: Vec<Syllable> = comp.symbols()[left.start..right.end]
-                .iter()
-                .filter_map(|symbol| symbol.to_syllable())
-                .collect();
-            if syllables.len() != right.end - left.start {
-                continue;
-            }
-            let merged_text = format!("{}{}", left.phrase, right.phrase);
-            let split_log_prob = left.phrase.log_prob() + right.phrase.log_prob();
-            let combined_log_prob = dict
-                .lookup(&syllables, self.lookup_strategy)
-                .into_iter()
-                .filter(|phrase| phrase.as_str() == merged_text)
-                .map(|phrase| phrase_log_probability(phrase.freq(), syllables.len()))
-                .max_by(|a, b| a.total_cmp(b));
-            if let Some(combined_log_prob) = combined_log_prob {
-                // When a dictionary compound exists for this span, remove the
-                // score advantage gained by splitting into single characters.
-                adjustment -= (split_log_prob - combined_log_prob).max(0.0);
+        // Check adjacent pairs and longer consecutive runs so a known
+        // compound split into 3+ pieces is also pulled back together.
+        for window_size in 2..=intervals.len().min(4) {
+            for window in intervals.windows(window_size) {
+                if !Self::is_contiguous_phrase_run(comp, window) {
+                    continue;
+                }
+                let start = window[0].start;
+                let end = window[window_size - 1].end;
+                let syllables: Vec<Syllable> = comp.symbols()[start..end]
+                    .iter()
+                    .filter_map(|symbol| symbol.to_syllable())
+                    .collect();
+                if syllables.len() != end - start {
+                    continue;
+                }
+                let merged_text: String = window.iter().map(|it| it.phrase.to_string()).collect();
+                let split_log_prob: f64 = window.iter().map(|it| it.phrase.log_prob()).sum();
+                let combined_log_prob = dict
+                    .lookup(&syllables, self.lookup_strategy)
+                    .into_iter()
+                    .filter(|phrase| phrase.as_str() == merged_text)
+                    .map(|phrase| phrase_log_probability(phrase.freq(), syllables.len()))
+                    .max_by(|a, b| a.total_cmp(b));
+                if let Some(combined_log_prob) = combined_log_prob {
+                    // When a dictionary compound exists for this span, remove the
+                    // score advantage gained by splitting into smaller pieces.
+                    adjustment -= (split_log_prob - combined_log_prob).max(0.0);
+                }
             }
         }
         adjustment
+    }
+
+    fn is_contiguous_phrase_run(comp: &Composition, window: &[PossibleInterval]) -> bool {
+        for pair in window.windows(2) {
+            let left = &pair[0];
+            let right = &pair[1];
+            if left.end != right.start {
+                return false;
+            }
+            if matches!(comp.gap(left.end), Some(Gap::Break)) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -827,6 +848,37 @@ mod tests {
                 end: 2,
                 is_phrase: true,
                 text: "代表".into()
+            }],
+            engine.convert(&dict, &composition)[0].intervals
+        );
+    }
+
+    #[test]
+    fn convert_prefers_three_char_compound_over_split_chars() {
+        let dict = TrieBuf::from([
+            (vec![syl![G, U, O, TONE2]], vec![("國", 9_999_999)]),
+            (vec![syl![M, I, EN, TONE2]], vec![("民", 9_999_999)]),
+            (vec![syl![D, ANG]], vec![("黨", 9_999_999)]),
+            (
+                vec![syl![G, U, O, TONE2], syl![M, I, EN, TONE2], syl![D, ANG]],
+                vec![("國民黨", 100)],
+            ),
+        ]);
+        let engine = ChewingEngine::new();
+        let mut composition = Composition::new();
+        for sym in [
+            Symbol::from(syl![G, U, O, TONE2]),
+            Symbol::from(syl![M, I, EN, TONE2]),
+            Symbol::from(syl![D, ANG]),
+        ] {
+            composition.push(sym);
+        }
+        assert_eq!(
+            vec![Interval {
+                start: 0,
+                end: 3,
+                is_phrase: true,
+                text: "國民黨".into()
             }],
             engine.convert(&dict, &composition)[0].intervals
         );
